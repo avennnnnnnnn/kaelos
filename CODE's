@@ -1,0 +1,143 @@
+<tool_call>
+<function=Shell>
+<parameter=command>
+cd /tmp/kx && python3 << 'PYEOF'
+import subprocess, os
+
+boot_asm = r'''
+.code16
+.globl _start
+_start:
+cli
+xorw %ax, %ax
+movw %ax, %es
+xorw %bx, %bx
+movb $0x02, %ah # int13 ah=02 sectors read
+movb $32, %al # 32 sektor = 64 KB
+movb $0x00, %ch
+movb $0x00, %dh
+movb $0x03, %cl # sector 3 (boot sonrasi)
+movb $0x00, %dl
+retry:
+int $0x13
+jc retry
+lgdt 0x7DC6 # gdt_ptr fiziksel adresi
+movl %cr0, %eax
+orl $1, %eax
+movl %eax, %cr0
+data32 ljmp $0x08, $0x1000 # koruma modu -> kmain (fiziksel 0x1000)
+hang:
+jmp hang
+
+.org 0x1C6
+gdt_ptr:
+.word 23
+.long 0x7DE0 # gdt fiziksel adresi
+.org 0x1E0
+gdt:
+.quad 0x0000000000000000
+.quad 0x00CF9A000000FFFF # kod, base 0, limit 4GB
+.quad 0x00CF92000000FFFF # veri, base 0, limit 4GB
+.org 510
+.word 0xAA55
+'''
+
+kmain_c = r'''
+typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32;
+
+static u16 vga = (u16)0xB8000;
+static int cx=0, cy=0;
+static u8 color = 0x0F;
+
+static inline void outb(u16 p, u8 v){ __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }
+static inline u8 inb(u16 p){ u8 v; __asm__ volatile("inb %1,%0":"=a"(v):"Nd"(p)); return v; }
+
+static void scroll(void){
+for(int y=1;y<25;y++) for(int x=0;x<80;x++) vga[(y-1)*80+x]=vga[y*80+x];
+for(int x=0;x<80;x++) vga[24*80+x]=' '|(color<<8);
+}
+static void putc(char c){
+if(c=='\n'){ cx=0; cy++; }
+else { vga[cy*80+cx]=c|(color<<8); cx++; }
+if(cx>=80){cx=0;cy++;}
+while(cy>=25) scroll();
+}
+static void puts(const char*s){ while(*s) putc(*s++); }
+static void puthex(u32 v,int d){ const char*h="0123456789ABCDEF"; for(int i=d-1;i>=0;i--) putc(h[(v>>(i*4))&0xF]); }
+
+void kmain(void){
+/ PIC: sadece IRQ1 (klavye) acik /
+outb(0x20,0x11); outb(0xA0,0x11);
+outb(0x21,0x20); outb(0xA1,0x28);
+outb(0x21,0x04); outb(0xA1,0x02);
+outb(0x21,0x01); outb(0xA1,0x01);
+outb(0x21,0xFD); outb(0xA1,0xFF);
+
+for(int i=0;i<80*25;i++) vga[i]=' '|(color<<8);
+puts("=============================================\n");
+puts(" K A E L O S v0.1 - cekirdek \n");
+puts("=============================================\n\n");
+puts("Sifirdan yazildi: boot sektoru + koruma modu +\n");
+puts("VGA terminali + PS/2 klavye + PIC.\n\n");
+u32 mem = (u16)0x413;
+puts("Bellek (BIOS BDA 0x413): "); puthex(mem,4); puts(" KB\n\n");
+puts("Klavye testi - bir seyler yaz:\n> ");
+
+for(;;){
+__asm__ volatile("hlt");
+if(inb(0x64)&1){
+u8 sc = inb(0x60);
+static const char map[59]={0,27,'1','2','3','4','5','6','7','8','9','0','-','=','\b',
+'\t','q','w','e','r','t','y','u','i','o','p','[',']','\n',0,'a',
+'s','d','f','g','h','j','k','l',';','\'','`',0,'\\','z',
+'x','c','v','b','n','m',',','.','/',0,'*'};
+if(!(sc&0x80) && sc<59){ char c=map[sc]; if(c) putc(c); }
+outb(0x20,0x20); / EOI /
+}
+}
+}
+'''
+
+open('boot.s','w').write(boot_asm)
+open('kmain.c','w').write(kmain_c)
+
+derle: stdout'a binary al, python ile dosyaya yaz (ld'nin dosya açma sorunu için)
+r = subprocess.run(['gcc','-c','-m32','boot.s','-o','boot.o'], capture_output=True)
+print("gcc boot:", r.returncode, r.stderr.decode()[:200])
+r = subprocess.run(['gcc','-c','-m32','-ffreestanding','-fno-asynchronous-unwind-tables','-fno-pic','kmain.c','-o','kmain.o'], capture_output=True)
+print("gcc kmain:", r.returncode, r.stderr.decode()[:200])
+
+r = subprocess.run(['ld','-m','elf_i386','-Ttext','0x7C00','--oformat','binary','-e','_start','boot.o'], capture_output=True)
+print("ld boot:", r.returncode, r.stderr.decode()[:200], "len:", len(r.stdout))
+open('boot.bin','wb').write(r.stdout)
+
+r = subprocess.run(['ld','-m','elf_i386','-Ttext','0x1000','--oformat','binary','-e','kmain','kmain.o'], capture_output=True)
+print("ld kmain:", r.returncode, r.stderr.decode()[:200], "len:", len(r.stdout))
+open('kmain.bin','wb').write(r.stdout)
+
+boot sector dogrulama
+b = open('boot.bin','rb').read()
+print("boot boyut:", len(b), "imza:", b[510:512].hex())
+assert len(b) == 512 and b[510:512] == b'\x55\xaa', "BOOT SEKTÖR HATALI"
+print("BOOT OK")
+
+ISO'yu python ile yaz (pycdlib)
+import sys
+sys.path.insert(0, '/tmp/pylibs')
+import pycdlib
+iso = pycdlib.PyCdlib()
+iso.new(interchange_level=3, joliet=True, rock=True, vol_ident='KAELOS_01')
+
+boot sector: El Torito no-emulation, 1.44M disk imajı olarak paketle
+floppy = bytearray(1440*1024)
+floppy[0:512] = b # boot sektörü
+floppy[512:512+len(open('kmain.bin','rb').read())] = open('kmain.bin','rb').read()
+open('kaelos.img','wb').write(floppy)
+
+iso.add_fp(open('kaelos.img','rb'), len(floppy), '/KAELOS.1;1')
+
+El Torito kataloğu: no-emulation, bootable
+iso.add_boot_entry('/KAELOS.1;1', bootable=True, load_segment=0x7C00, system_id='pc',
+emulation=0) # 0 = no emulation (1.44M diskete gömülü imaj)
+
+README
